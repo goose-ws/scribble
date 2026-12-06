@@ -11,9 +11,23 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # SQLAlchemy 2.1 requires Python 3.11+, but the CUDA image runs Python 3.10.
+      # Stay on 2.0.x (patch releases still come through) until the CUDA image moves.
+      - dependency-name: "sqlalchemy"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # PyAV 19 removed the metadata_errors argument faster-whisper passes to av.open(),
+      # and newer majors may drop the Python 3.10 wheels the CUDA image needs.
+      - dependency-name: "av"
+        update-types: ["version-update:semver-major"]
 
   # Maintain dependencies for Docker
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # CUDA 13 images don't ship libcublas.so.12, which faster-whisper/ctranslate2
+      # still needs. Stay on CUDA 12.x until upstream supports CUDA 13.
+      - dependency-name: "nvidia/cuda"
+        update-types: ["version-update:semver-major"]
