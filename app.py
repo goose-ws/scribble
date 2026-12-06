@@ -18,7 +18,8 @@ from sqlalchemy import func, case
 from config import load_config, save_config
 from database import init_db, db
 from models import Campaign, Session, Job, Transcript, LLMLog, DiscordLog
-from worker import JobManager
+from worker import JobManager, CHECKLIST_MARKER
+from model_validation import validate_whisper_model
 import exports
 from urllib.parse import urlparse, urljoin
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ app = Flask(__name__)
 app_config = load_config()
 app.secret_key = app_config.get('flask_secret_key', 'fallback_dev_key_if_config_fails')
 
-APP_VERSION = '4.3.14'
+APP_VERSION = '4.3.16'
 
 def apply_transcript_options(text, campaign, session=None):
     """
@@ -395,6 +396,7 @@ def dashboard():
 def settings():
     config = load_config()
     if request.method == 'POST':
+        old_whisper_model = config.get('whisper_model')
         for key, value in request.form.items():
             # webui_password is handled explicitly below (only rehashed when
             # non-empty) — including it here would blindly overwrite the
@@ -438,8 +440,26 @@ def settings():
                 except (ValueError, TypeError): pass
         config['llm_costs'] = llm_costs
 
+        # Validate a changed Whisper model before accepting it. A model that
+        # definitely won't load is reverted to the previous value; if we simply
+        # can't check (e.g. Hugging Face unreachable) it is saved with a warning.
+        settings_message = 'Settings saved successfully!'
+        new_whisper_model = (config.get('whisper_model') or '').strip()
+        config['whisper_model'] = new_whisper_model or old_whisper_model
+        if config['whisper_model'] != old_whisper_model:
+            status, msg = validate_whisper_model(config['whisper_model'], config.get('hf_token'))
+            if status == 'invalid':
+                rejected = config['whisper_model']
+                config['whisper_model'] = old_whisper_model
+                settings_message = None
+                flash(f"Whisper model '{rejected}' was not saved: {msg} "
+                      f"Other settings were saved; the model is still '{old_whisper_model}'.", 'error')
+            elif status == 'unverified':
+                flash(f"Whisper model saved, but could not be verified: {msg}", 'warning')
+
         save_config(config)
-        flash('Settings saved successfully!', 'success')
+        if settings_message:
+            flash(settings_message, 'success')
         return redirect(url_for('settings'))
 
     return render_template('settings.html', config=config)
@@ -467,6 +487,15 @@ def campaigns():
         if not name:
             flash('Campaign Name is required.', 'error')
             return redirect(url_for('campaigns'))
+
+        new_whisper_model = (request.form.get('whisper_model') or '').strip()
+        if new_whisper_model:
+            status, msg = validate_whisper_model(new_whisper_model, load_config().get('hf_token'))
+            if status == 'invalid':
+                flash(f"Campaign not created. Whisper model '{new_whisper_model}': {msg}", 'error')
+                return redirect(url_for('campaigns'))
+            elif status == 'unverified':
+                flash(f"Whisper model could not be verified: {msg}", 'warning')
 
         selected_scripts = request.form.getlist('scripts')
         script_paths_str = ",".join(selected_scripts)
@@ -538,6 +567,15 @@ def edit_campaign(id):
     current_scripts = campaign.script_paths.split(',') if campaign.script_paths else []
 
     if request.method == 'POST':
+        new_whisper_model = (request.form.get('whisper_model') or '').strip()
+        if new_whisper_model and new_whisper_model != (campaign.whisper_model or ''):
+            status, msg = validate_whisper_model(new_whisper_model, load_config().get('hf_token'))
+            if status == 'invalid':
+                flash(f"Campaign not updated. Whisper model '{new_whisper_model}': {msg}", 'error')
+                return redirect(url_for('edit_campaign', id=id))
+            elif status == 'unverified':
+                flash(f"Whisper model could not be verified: {msg}", 'warning')
+
         campaign.name = request.form.get('name')
         campaign.discord_webhook = request.form.get('discord_webhook')
         campaign.system_prompt = request.form.get('system_prompt')
@@ -1013,7 +1051,8 @@ def api_session_jobs(session_id):
             'status': j.status,
             'logs': j.logs or '',
             'duration': fmt_duration(j),
-            'updated_at': j.updated_at.strftime('%H:%M:%S') if j.updated_at else '—'
+            'created_at': (j.created_at.isoformat() + 'Z') if j.created_at else None,
+            'updated_at': (j.updated_at.isoformat() + 'Z') if j.updated_at else None
         } for j in jobs]
     })
 
@@ -1239,61 +1278,64 @@ def download_file(session_id, file_type):
         headers={"Content-disposition": f"attachment; filename={filename}"}
     )
 
+def _ensure_session_files(session_obj, target_user=None):
+    logging.info(f"Checking files for Session {session_obj.id} (User: {target_user})...")
+
+    if os.path.exists(session_obj.directory_path):
+        flacs = [f for f in os.listdir(session_obj.directory_path) if f.endswith('.flac')]
+
+        if target_user:
+            if any(target_user in f for f in flacs):
+                logging.info("Target user file found on disk.")
+                return True
+        elif flacs:
+            logging.info("Session files found on disk.")
+            return True
+
+    archive_dir = '/data/archive'
+    archive_path = os.path.join(archive_dir, session_obj.original_filename)
+
+    if not os.path.exists(archive_path):
+         for f in os.listdir(archive_dir):
+            if f.endswith(session_obj.original_filename):
+                archive_path = os.path.join(archive_dir, f)
+                logging.info(f"Found archive match: {archive_path}")
+                break
+
+    if os.path.exists(archive_path):
+        try:
+            os.makedirs(session_obj.directory_path, exist_ok=True)
+            with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+                if target_user:
+                    found_in_zip = False
+                    for name in zip_ref.namelist():
+                        if target_user in name and name.endswith('.flac'):
+                            logging.info(f"Extracting single file: {name}")
+                            zip_ref.extract(name, session_obj.directory_path)
+                            found_in_zip = True
+                            break
+                    if not found_in_zip:
+                        logging.warning(f"User {target_user} not found in zip. Extracting all.")
+                        zip_ref.extractall(session_obj.directory_path)
+                else:
+                    logging.info("Extracting full session.")
+                    zip_ref.extractall(session_obj.directory_path)
+            return True
+        except Exception as e:
+            logging.error(f"Archive restoration failed: {e}")
+            flash(f"Error restoring from archive: {e}", "danger")
+            return False
+
+    logging.error(f"Archive not found for: {session_obj.original_filename}")
+    return False
+
 @app.route('/session/<int:session_id>/action/<action_type>', methods=['POST'])
 @login_required
 def session_action(session_id, action_type):
     session_obj = Session.query.get_or_404(session_id)
 
     def ensure_files_exist(target_user=None):
-        logging.info(f"Checking files for Session {session_id} (User: {target_user})...")
-
-        if os.path.exists(session_obj.directory_path):
-            flacs = [f for f in os.listdir(session_obj.directory_path) if f.endswith('.flac')]
-
-            if target_user:
-                if any(target_user in f for f in flacs):
-                    logging.info("Target user file found on disk.")
-                    return True
-            elif flacs:
-                logging.info("Session files found on disk.")
-                return True
-
-        archive_dir = '/data/archive'
-        archive_path = os.path.join(archive_dir, session_obj.original_filename)
-
-        if not os.path.exists(archive_path):
-             for f in os.listdir(archive_dir):
-                if f.endswith(session_obj.original_filename):
-                    archive_path = os.path.join(archive_dir, f)
-                    logging.info(f"Found archive match: {archive_path}")
-                    break
-
-        if os.path.exists(archive_path):
-            try:
-                os.makedirs(session_obj.directory_path, exist_ok=True)
-                with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-                    if target_user:
-                        found_in_zip = False
-                        for name in zip_ref.namelist():
-                            if target_user in name and name.endswith('.flac'):
-                                logging.info(f"Extracting single file: {name}")
-                                zip_ref.extract(name, session_obj.directory_path)
-                                found_in_zip = True
-                                break
-                        if not found_in_zip:
-                            logging.warning(f"User {target_user} not found in zip. Extracting all.")
-                            zip_ref.extractall(session_obj.directory_path)
-                    else:
-                        logging.info("Extracting full session.")
-                        zip_ref.extractall(session_obj.directory_path)
-                return True
-            except Exception as e:
-                logging.error(f"Archive restoration failed: {e}")
-                flash(f"Error restoring from archive: {e}", "danger")
-                return False
-
-        logging.error(f"Archive not found for: {session_obj.original_filename}")
-        return False
+        return _ensure_session_files(session_obj, target_user)
 
     if action_type == 'retranscribe' or action_type.startswith('retranscribe_user_'):
 
@@ -1399,6 +1441,94 @@ def session_action(session_id, action_type):
 
     return redirect(url_for('session_detail', session_id=session_obj.id))
 
+@app.route('/session/<int:session_id>/run_actions', methods=['POST'])
+@login_required
+def run_session_actions(session_id):
+    """Queue the actions ticked in the Session Actions checklist, in a fixed, safe order."""
+    session_obj = Session.query.get_or_404(session_id)
+
+    step_for_action = {
+        'retranscribe': 'transcribe',
+        'rebuild_transcript': 'rebuild_transcript',
+        'regenerate_summary': 'summarize_only',
+        'rerun_scripts': 'run_scripts',
+        'post_discord': 'post_discord',
+        'cleanup_files': 'cleanup_files',
+    }
+    # Run order matters: transcript -> master -> recap -> scripts -> Discord -> cleanup
+    order = ['retranscribe', 'rebuild_transcript', 'regenerate_summary',
+             'rerun_scripts', 'post_discord', 'cleanup_files']
+    # A full re-transcription already rebuilds the master transcript and then
+    # queues a recap, post-recap scripts and (if enabled) the Discord post.
+    covered_by_retranscribe = {'rebuild_transcript', 'regenerate_summary', 'rerun_scripts', 'post_discord'}
+
+    selected = set(request.form.getlist('actions')) & set(step_for_action)
+    if not selected:
+        flash('No actions selected.', 'info')
+        return redirect(url_for('session_detail', session_id=session_id))
+
+    # Optional model override for the recap (only present in the form when the
+    # fields were enabled). Blank clears the override; absent leaves it alone.
+    override_note = ""
+    if ('llm_provider' in request.form or 'llm_model' in request.form) \
+            and (selected & {'retranscribe', 'regenerate_summary'}):
+        override_provider = (request.form.get('llm_provider') or '').strip()
+        override_model = (request.form.get('llm_model') or '').strip()
+        session_obj.session_llm_provider = override_provider or None
+        session_obj.session_llm_model = override_model or None
+        if override_provider or override_model:
+            override_note = (f"\nModel override for this session: "
+                             f"{session_obj.session_llm_provider or '(inherited provider)'} / "
+                             f"{session_obj.session_llm_model or '(inherited model)'}")
+
+    if 'retranscribe' in selected:
+        if not _ensure_session_files(session_obj):
+            flash('Re-transcribe skipped: source files not found in /data/input or /data/archive.', 'danger')
+            selected.discard('retranscribe')
+        else:
+            folded = selected & covered_by_retranscribe
+            if folded:
+                selected -= covered_by_retranscribe
+                flash('Re-transcribe already rebuilds the master transcript and then re-runs the recap, '
+                      'post-recap scripts and Discord post (if enabled for the campaign), so those '
+                      'selections were folded into it.', 'info')
+
+    if 'rebuild_transcript' in selected and not Transcript.query.filter_by(session_id=session_obj.id).count():
+        flash('Master transcript rebuild skipped: no per-user transcripts exist.', 'danger')
+        selected.discard('rebuild_transcript')
+
+    if 'regenerate_summary' in selected:
+        has_transcript = bool(session_obj.transcript_text) or os.path.exists(
+            os.path.join(session_obj.directory_path, "session_transcript.txt"))
+        if not has_transcript and 'rebuild_transcript' not in selected:
+            flash('Re-request recap skipped: no transcript found.', 'danger')
+            selected.discard('regenerate_summary')
+
+    if 'post_discord' in selected and not session_obj.summary_text and 'regenerate_summary' not in selected:
+        flash('Post to Discord skipped: no recap available to post.', 'danger')
+        selected.discard('post_discord')
+
+    queued_labels = []
+    for action in order:
+        if action not in selected:
+            continue
+        job = Job(session_id=session_obj.id, step=step_for_action[action], status='pending',
+                  logs=f"{CHECKLIST_MARKER}...")
+        if action == 'regenerate_summary':
+            job.logs += override_note
+        db.session.add(job)
+        db.session.flush()  # assigns ids in order, which is the order the worker runs them
+        queued_labels.append(action.replace('_', ' '))
+
+    if queued_labels:
+        session_obj.status = "Processing"
+        db.session.commit()
+        flash(f"Queued {len(queued_labels)} action(s): {', '.join(queued_labels)}.", 'success')
+    else:
+        db.session.commit()
+
+    return redirect(url_for('session_detail', session_id=session_id))
+
 @app.route('/session/<int:session_id>/status')
 @login_required
 def session_status_api(session_id):
@@ -1480,20 +1610,6 @@ def delete_session(session_id):
         flash(f'Error deleting session from DB: {e}', 'error')
 
     return redirect(url_for('dashboard'))
-
-@app.route('/job/<int:job_id>/retry', methods=['POST'])
-@login_required
-def retry_job(job_id):
-    job = Job.query.get_or_404(job_id)
-
-    job.status = 'pending'
-    job.logs += f"\n\n--- Retry initiated by user at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ---\n"
-
-    job.session.status = "Processing"
-
-    db.session.commit()
-    flash(f'Job "{job.step}" queued for retry.', 'success')
-    return redirect(url_for('session_detail', session_id=job.session.id))
 
 if not os.environ.get("SCRIBBLE_MIGRATE_ONLY") and \
    (not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):

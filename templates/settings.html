@@ -23,7 +23,7 @@
                             <div class="col-md-6 mb-2">
                                 <label class="form-label">Address</label>
                                 <input type="text" name="db_address" class="form-control" value="{{ config.db_address }}" placeholder="192.168.1.50:3306">
-                                <small class="form-text text-muted">The IP or hostname and port of your database server.<br />Append ':port' if using a non-standard port.</small>
+                                <small class="form-text text-muted">The IP or hostname and port of your database server.<br />Append <code>:port</code> if using a non-standard port.</small>
                             </div>
                             <div class="col-md-6 mb-2">
                                 <label class="form-label">Database Name</label>
@@ -69,12 +69,18 @@
                         <div class="form-text text-muted mb-2"><i class="bi bi-info-circle"></i>No GPU detected, CPU mode forced.</div>
                         <input type="hidden" name="device" value="cpu">
                     {% else %}
-                        <small class="form-text text-muted d-block mb-2">Select 'CUDA' to use GPU acceleration or 'CPU' for processor only.</small>
+                        <small class="form-text text-muted d-block mb-2">
+                            <code>CUDA</code> to use GPU acceleration.<br />
+                            <code>CPU</code> for processor only.
+                        </small>
                     {% endif %}
 
-                    <label class="form-label">Model Name</label>
+                    <label class="form-label">Model Name </label>
                     <input type="text" name="whisper_model" class="form-control mb-1" value="{{ config.whisper_model }}">
-                    <small class="form-text text-muted d-block mb-2">Faster-Whisper model size (e.g., tiny, base, small, medium, large-v3).</small>
+                    <small class="form-text text-muted d-block mb-2">Faster-Whisper model size (e.g., <code>tiny</code>, <code>base</code>, <code>small</code>, <code>medium</code>, <code>large-v3</code>).<br />
+                    Or a Hugging Face model in CTranslate2 format (e.g., <code>Systran/faster-whisper-large-v3</code>).<br />
+                    <a href="https://huggingface.co/models?sort=likes&search=whisper">Click here</a> to browse Whisper models on Hugging Face.<br />
+                    Model is validated on save.</small>
                     
                     <div class="row">
                         <div class="col-6">
@@ -103,7 +109,7 @@
 
                     <label class="form-label">Language Code</label>
                     <input type="text" name="whisper_language" class="form-control mb-1" value="{{ config.whisper_language }}">
-                    <small class="form-text text-muted d-block mb-2">ISO code for the language (e.g., 'en' for English).</small>
+                    <small class="form-text text-muted d-block mb-2">ISO code for the language.<br />(e.g., <code>en</code> for English)</small>
 
                     <div class="form-group mb-2">
                       <label for="whisper_no_speech_threshold">No-Speech Threshold</label>
@@ -185,7 +191,7 @@
                           <input type="number" step="1" min="0" class="form-control"
                                  id="vad_min_silence_ms" name="vad_min_silence_ms"
                                  value="{{ config.vad_min_silence_ms }}">
-                          <small class="form-text text-muted">Minimum silence to trigger a segment split. Default: 1000</small>
+                          <small class="form-text text-muted">Minimum silence to trigger a segment split. Default: <code>1000</code></small>
                         </div>
                         </div>
 
@@ -195,7 +201,7 @@
                           <input type="number" step="0.5" min="0" class="form-control"
                                  id="vad_max_speech_s" name="vad_max_speech_s"
                                  value="{{ config.vad_max_speech_s }}">
-                          <small class="form-text text-muted">Forces split after this many seconds of speech. Default: 20.0</small>
+                          <small class="form-text text-muted">Forces split after this many seconds of speech. Default: <code>20.0</code></small>
                         </div>
                         </div>
                     </div>
@@ -217,9 +223,24 @@
                     </div>
         
                     <div class="mb-3">
-                        <label class="form-label">Default Model Name</label>
-                        <input type="text" name="llm_model" class="form-control" value="{{ config.llm_model or 'gemini-flash-latest' }}">
-                        <small class="form-text text-muted">The specific model identifier used by the Default Provider (e.g. gemini-flash-latest, claude-sonnet-4-5, gpt-4o, llama3).</small>
+                        {# Checkbox first, hidden "off" second: an unchecked box sends nothing, so the hidden
+                           value is what gets saved. When checked, "on" arrives first and wins. #}
+                        <div id="auto-model-block" class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" name="llm_model_auto" id="llm_model_auto" value="on" {% if config.llm_model_auto %}checked{% endif %}>
+                            <input type="hidden" name="llm_model_auto" value="off">
+                            <label class="form-check-label" for="llm_model_auto">Auto determine latest model</label>
+                            <small class="form-text text-muted d-block">
+                                Asks the provider which models are available and uses the newest suitable one. Campaign or session model overrides still take priority.
+                                <span class="auto-detail" data-provider="Google"><br /><code>Google</code>: newest Hydrogen-tier model (currently <code>gemini-4-hydrogen</code>, the free-tier option).</span>
+                                <span class="auto-detail" data-provider="OpenAI"><br /><code>OpenAI</code>: newest plain <code>gpt-N</code> model (skips <code>-mini</code>, <code>-pro</code>, and dated versions).</span>
+                                <span class="auto-detail" data-provider="Anthropic"><br /><code>Anthropic</code>: most recently released Sonnet model.</span>
+                            </small>
+                        </div>
+
+                        <label class="form-label" id="llm_model_label">Default Model Name</label>
+                        <input type="text" name="llm_model" id="llm_model" class="form-control" value="{{ config.llm_model or 'gemini-4-hydrogen' }}">
+                        <small class="form-text text-muted" id="llm_model_help_manual">The specific model identifier used by the Default Provider (e.g. <code>gemini-4-hydrogen</code>, <code>claude-sonnet-4-5</code>, <code>gpt-4o</code>, <code>llama3</code>).</small>
+                        <small class="form-text text-muted" id="llm_model_help_auto" style="display:none;">Used only if the latest model can't be determined (for example, the provider is unreachable or the key is missing). Examples: <code>gemini-4-hydrogen</code>, <code>claude-sonnet-4-5</code>, <code>gpt-4o</code>.</small>
                     </div>
 
                     <hr>
@@ -361,6 +382,30 @@
         }
     }
     
-    document.addEventListener('DOMContentLoaded', toggleDbFields);
+    function toggleAutoModel() {
+        const provider = document.querySelector('select[name="llm_provider"]').value;
+        const auto = document.getElementById('llm_model_auto');
+        const supportsAuto = ['Google', 'OpenAI', 'Anthropic'].includes(provider);
+        const autoOn = supportsAuto && auto.checked;
+
+        // Hide (not disable) the checkbox for providers without auto mode, so its
+        // saved value still submits unchanged.
+        document.getElementById('auto-model-block').style.display = supportsAuto ? '' : 'none';
+        document.querySelectorAll('.auto-detail').forEach(el => {
+            el.style.display = (el.dataset.provider === provider) ? '' : 'none';
+        });
+
+        // The model field is never disabled: with auto on it becomes the fallback.
+        document.getElementById('llm_model_label').textContent = autoOn ? 'Fallback Model Name' : 'Default Model Name';
+        document.getElementById('llm_model_help_manual').style.display = autoOn ? 'none' : '';
+        document.getElementById('llm_model_help_auto').style.display = autoOn ? '' : 'none';
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+        toggleDbFields();
+        toggleAutoModel();
+        document.querySelector('select[name="llm_provider"]').addEventListener('change', toggleAutoModel);
+        document.getElementById('llm_model_auto').addEventListener('change', toggleAutoModel);
+    });
 </script>
 {% endblock %}

@@ -41,6 +41,7 @@ COPY --chmod=775 scripts/db_migrate.py /app/scripts
 COPY --chmod=775 scripts/password_reset.py /app/scripts
 COPY --chmod=775 llm_engine.py /app
 COPY --chmod=775 models.py /app
+COPY --chmod=775 model_validation.py /app
 COPY --chmod=775 transcription_engine.py /app
 COPY --chmod=775 worker.py /app
 COPY --chmod=775 exports.py /app

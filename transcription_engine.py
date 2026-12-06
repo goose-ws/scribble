@@ -10,6 +10,15 @@ from config import get_effective_config
 from sqlalchemy import text
 
 
+class TranscriptionFailedError(Exception):
+    """Raised when none of the audio files could be transcribed.
+
+    The message is written to be read as-is in the job log, so the worker
+    shows it without a traceback (see `user_facing`).
+    """
+    user_facing = True
+
+
 # --- Custom Log Handler ---
 class DBLogHandler(logging.Handler):
     FLUSH_EVERY = 1 # write to DB once per log line
@@ -106,6 +115,8 @@ def run_transcription(job, config, app):
     db.session.commit()
 
     master_transcript = []
+    attempted = 0
+    failures = []   # (filename, error message) for files that raised
 
     # 5. Process each file
     for i, file_path in enumerate(flac_files):
@@ -122,6 +133,7 @@ def run_transcription(job, config, app):
         job.logs += f"\n[{timestamp}] Transcribing: {filename} (User: {username})"
         db.session.commit()
 
+        attempted += 1
         user_transcript_lines = []
 
         try:
@@ -176,8 +188,22 @@ def run_transcription(job, config, app):
 
         except Exception as e:
             job.logs += f"\nERROR processing file {filename}: {e}"
+            failures.append((filename, str(e)))
             db.session.commit()
             continue
+
+    # If every file failed, stop here rather than saving an empty transcript.
+    # Raising skips archiving, source cleanup and the summary job (the worker only
+    # does those after this function returns), and leaves any existing transcript intact.
+    if attempted and len(failures) == attempted:
+        db_handler.flush()
+        fw_logger.removeHandler(db_handler)
+        first_file, first_error = failures[0]
+        raise TranscriptionFailedError(
+            f"None of the {attempted} audio file(s) could be transcribed, so no transcript was saved "
+            f"(any existing transcript was left unchanged). Nothing was archived, deleted or summarized; "
+            f"fix the cause and retry. First error, for {first_file}: {first_error}"
+        )
 
     # 6. Cleanup & Save Master
     db_handler.flush()

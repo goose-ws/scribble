@@ -105,7 +105,7 @@
                 <div class="card-body">
                     <div class="row g-3">
                         <div class="col-md-6">
-                            <label class="form-label">Model</label>
+                            <label class="form-label">Model <a href="https://huggingface.co/models?sort=likes&search=whisper" target="_blank" rel="noopener" class="ms-1 text-decoration-none" data-bs-toggle="tooltip" title="Browse Whisper models on Hugging Face (look for faster-whisper / ct2 models)"><i class="bi bi-box-arrow-up-right"></i></a></label>
                             <input type="text" name="whisper_model" class="form-control"
                                    value="{{ campaign.whisper_model or '' }}"
                                    placeholder="Inherit global ({{ config.whisper_model }})">

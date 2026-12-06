@@ -41,7 +41,8 @@ DEFAULT_CONFIG = {
     "vad_max_speech_s": 10.0,
     # LLM
     "llm_provider": "Google",
-    "llm_model": "gemini-flash-latest",
+    "llm_model": "gemini-4-hydrogen",
+    "llm_model_auto": True,
     "google_api_key": "",
     "anthropic_api_key": "",
     "openai_api_key": "",

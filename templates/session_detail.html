@@ -86,26 +86,6 @@
         </button>
     </div>
 
-    <!-- Cleanup Modal -->
-    <div class="modal fade" id="cleanupModal" tabindex="-1">
-        <div class="modal-dialog"><div class="modal-content">
-            <div class="modal-header">
-                <h5 class="modal-title"><i class="bi bi-hdd me-2"></i>Clean Up Raw Files?</h5>
-                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-            </div>
-            <div class="modal-body">
-                <p>This will delete the raw audio files (<code>.flac</code>, <code>.zip</code>, etc.) from disk for this session.</p>
-                <p class="text-muted small">The session record, transcript, and recap are kept.</p>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                <form action="{{ url_for('cleanup_session_files', session_id=recording_session.id) }}" method="POST">
-                    <button type="submit" class="btn btn-warning">Remove Audio Files</button>
-                </form>
-            </div>
-        </div></div>
-    </div>
-
     <!-- Delete Modal -->
     <div class="modal fade" id="deleteModal" tabindex="-1">
         <div class="modal-dialog"><div class="modal-content">
@@ -384,16 +364,20 @@
             {% for job in jobs %}
             <div class="accordion-item" id="job-card-{{ job.id }}">
                 <h2 class="accordion-header">
-                    <button class="accordion-button {% if job.status != 'processing' and job.status != 'error' %}collapsed{% endif %}"
+                    <button class="accordion-button {% if job.status != 'processing' %}collapsed{% endif %}"
                             type="button" data-bs-toggle="collapse" data-bs-target="#collapse{{ job.id }}">
                         <div class="d-flex w-100 justify-content-between align-items-center me-3">
                             <span>
-                                <strong>{{ job.step|title }}</strong>
+                                <strong>{{ job.step|replace('_', ' ')|replace(':', ': ')|title }}</strong>
                                 <span id="job-status-{{ job.id }}" class="badge ms-2
                                     {% if job.status == 'completed' %}bg-success
                                     {% elif job.status == 'processing' %}bg-warning text-dark
                                     {% elif job.status == 'error' %}bg-danger
                                     {% else %}bg-secondary{% endif %}">{{ job.status }}</span>
+                                <small id="job-times-{{ job.id }}" class="job-times d-block text-muted"
+                                       data-created="{% if job.created_at %}{{ job.created_at.isoformat() }}Z{% endif %}"
+                                       data-updated="{% if job.updated_at %}{{ job.updated_at.isoformat() }}Z{% endif %}"
+                                       data-status="{{ job.status }}"></small>
                             </span>
                             <small id="job-time-{{ job.id }}" class="text-muted">
                                 <i class="bi bi-stopwatch"></i> {{ job_durations[job.id] }}
@@ -401,14 +385,9 @@
                         </div>
                     </button>
                 </h2>
-                <div id="collapse{{ job.id }}" class="accordion-collapse collapse {% if job.status == 'processing' or job.status == 'error' %}show{% endif %}" data-bs-parent="#jobAccordion">
+                <div id="collapse{{ job.id }}" class="accordion-collapse collapse {% if job.status == 'processing' %}show{% endif %}" data-bs-parent="#jobAccordion">
                     <div class="accordion-body bg-dark text-light p-2">
                         <pre id="job-logs-{{ job.id }}" style="max-height:300px;overflow-y:auto;font-size:0.8rem;margin:0;">{{ job.logs }}</pre>
-                        <div id="job-retry-{{ job.id }}" class="mt-2 pt-2 border-top border-secondary text-end {% if job.status != 'error' %}d-none{% endif %}">
-                            <form method="POST" action="/job/{{ job.id }}/retry" style="display:inline;">
-                                <button type="submit" class="btn btn-sm btn-danger">Retry Step</button>
-                            </form>
-                        </div>
                     </div>
                 </div>
             </div>
@@ -420,25 +399,44 @@
                 <h6 class="m-0"><i class="bi bi-tools"></i> Session Actions</h6>
             </div>
             <div class="card-body">
-                <div class="d-grid gap-2">
-                    {% set folder_exists = folder_exists_check(recording_session.directory_path, recording_session.original_filename) %}
-                    <form method="POST" action="/session/{{ recording_session.id }}/action/retranscribe">
-                        <button type="submit" class="btn btn-outline-primary w-100 {% if not folder_exists %}disabled{% endif %}"
-                                onclick="return confirm('Warning: Overwrite ALL transcripts?')">
-                            <i class="bi bi-mic-fill"></i> Re-Transcribe Session (Full)
-                        </button>
-                    </form>
-                    {% if not folder_exists %}<small class="text-danger text-center">Zip file not in archive</small>{% endif %}
-                    <form method="POST" action="/session/{{ recording_session.id }}/action/rebuild_transcript">
-                        <button type="submit" class="btn btn-outline-info w-100">
-                            <i class="bi bi-layers-half"></i> Re-Generate Master Transcript
-                        </button>
-                    </form>
-                    <form method="POST" action="/session/{{ recording_session.id }}/action/regenerate_summary">
-                        <div class="mb-2">
+                {% set folder_exists = folder_exists_check(recording_session.directory_path, recording_session.original_filename) %}
+                {% set eff_provider = recording_session.campaign.llm_provider or config.llm_provider %}
+                {% if recording_session.campaign.llm_model %}
+                    {% set eff_model = recording_session.campaign.llm_model %}
+                {% elif config.llm_model_auto and eff_provider in ['Google', 'OpenAI', 'Anthropic'] %}
+                    {% set eff_model = 'auto: newest ' ~ eff_provider ~ ' model' %}
+                {% else %}
+                    {% set eff_model = config.llm_model %}
+                {% endif %}
+
+                <form id="actionsForm" method="POST" action="{{ url_for('run_session_actions', session_id=recording_session.id) }}">
+                    <p class="small text-muted mb-3">Tick what you want to run, then press the button. Selected steps run one after another in the order shown; if one fails, the rest are skipped.</p>
+
+                    <div class="form-check mb-3">
+                        <input class="form-check-input action-check" type="checkbox" name="actions" value="retranscribe" id="act-retranscribe"
+                               data-label="Re-transcribe session (full)" data-warn="overwrites ALL transcripts"
+                               {% if not folder_exists %}disabled{% endif %}>
+                        <label class="form-check-label" for="act-retranscribe"><i class="bi bi-mic-fill"></i> Re-transcribe session (full)</label>
+                        <small class="d-block text-muted">Also rebuilds the master transcript, then re-runs the recap, scripts and Discord post.</small>
+                        {% if not folder_exists %}<small class="d-block text-danger">Zip file not in archive</small>{% endif %}
+                    </div>
+
+                    <div class="form-check mb-3">
+                        <input class="form-check-input action-check" type="checkbox" name="actions" value="rebuild_transcript" id="act-rebuild"
+                               data-label="Re-generate master transcript">
+                        <label class="form-check-label" for="act-rebuild"><i class="bi bi-layers-half"></i> Re-generate master transcript</label>
+                        <small class="d-block text-muted">Merges the per-user transcripts again.</small>
+                    </div>
+
+                    <div class="form-check mb-3">
+                        <input class="form-check-input action-check" type="checkbox" name="actions" value="regenerate_summary" id="act-recap"
+                               data-label="Re-request recap" data-warn="overwrites the current recap">
+                        <label class="form-check-label" for="act-recap"><i class="bi bi-cpu"></i> Re-request recap</label>
+                        <small class="d-block text-muted">Asks the LLM for a new recap.</small>
+                        <div id="override-fields" class="mt-2">
                             <label class="form-label small mb-1">
                                 Model override for this session
-                                <small class="text-muted">(leave blank to inherit {{ recording_session.campaign.llm_provider or config.llm_provider }} / {{ recording_session.campaign.llm_model or config.llm_model }})</small>
+                                <small class="text-muted">(leave blank to inherit {{ eff_provider }} / {{ eff_model }})</small>
                             </label>
                             <div class="row g-1">
                                 <div class="col-12 col-sm-5">
@@ -453,29 +451,37 @@
                                 <div class="col-12 col-sm-7">
                                     <input type="text" name="llm_model" class="form-control form-control-sm"
                                            value="{{ recording_session.session_llm_model or '' }}"
-                                           placeholder="Inherit ({{ recording_session.campaign.llm_model or config.llm_model }})">
+                                           placeholder="Inherit ({{ eff_model }})">
                                 </div>
                             </div>
                         </div>
-                        <button type="submit" class="btn btn-outline-warning w-100"
-                                onclick="return confirm('Overwrite current recap?')">
-                            <i class="bi bi-cpu"></i> Re-Request Recap
-                        </button>
-                    </form>
-                    <form method="POST" action="/session/{{ recording_session.id }}/action/rerun_scripts">
-                        <button type="submit" class="btn btn-outline-secondary w-100">
-                            <i class="bi bi-terminal"></i> Re-Run Post Recap Scripts
-                        </button>
-                    </form>
-                    <form method="POST" action="/session/{{ recording_session.id }}/action/post_discord">
-                        <button type="submit" class="btn btn-outline-primary w-100">
-                            <i class="bi bi-discord"></i> Post to Discord
-                        </button>
-                    </form>
-                    <button type="button" class="btn btn-outline-warning" data-bs-toggle="modal" data-bs-target="#cleanupModal">
-                        <i class="bi bi-hdd"></i> Clean Session Files
+                    </div>
+
+                    <div class="form-check mb-3">
+                        <input class="form-check-input action-check" type="checkbox" name="actions" value="rerun_scripts" id="act-scripts"
+                               data-label="Re-run post-recap scripts">
+                        <label class="form-check-label" for="act-scripts"><i class="bi bi-terminal"></i> Re-run post-recap scripts</label>
+                    </div>
+
+                    <div class="form-check mb-3">
+                        <input class="form-check-input action-check" type="checkbox" name="actions" value="post_discord" id="act-discord"
+                               data-label="Post to Discord">
+                        <label class="form-check-label" for="act-discord"><i class="bi bi-discord"></i> Post to Discord</label>
+                    </div>
+
+                    <div class="form-check mb-3">
+                        <input class="form-check-input action-check" type="checkbox" name="actions" value="cleanup_files" id="act-cleanup"
+                               data-label="Clean session files" data-warn="deletes the raw audio files from disk">
+                        <label class="form-check-label" for="act-cleanup"><i class="bi bi-hdd"></i> Clean session files</label>
+                        <small class="d-block text-muted">Deletes raw audio (<code>.flac</code>, <code>.zip</code>, etc.). The record, transcript and recap are kept. Runs last.</small>
+                    </div>
+
+                    <small id="folded-note" class="d-none d-block text-info mb-2">Re-transcribe already covers the master transcript, recap, scripts and Discord post, so those are turned off.</small>
+
+                    <button type="submit" id="runActionsBtn" class="btn btn-warning w-100" disabled>
+                        <i class="bi bi-play-fill"></i> Run Selected Actions (<span id="actionCount">0</span>)
                     </button>
-                </div>
+                </form>
             </div>
         </div>
     </div>
@@ -548,6 +554,46 @@
         }
     }
 
+    // ── Session Actions checklist ────────────────────────────────────────────
+    document.querySelectorAll('.job-times').forEach(renderJobTimes);
+
+    (function () {
+        const form = document.getElementById('actionsForm');
+        if (!form) return;
+        const checks = Array.from(form.querySelectorAll('.action-check'));
+        const byValue = v => form.querySelector('.action-check[value="' + v + '"]');
+        const covered = ['rebuild_transcript', 'regenerate_summary', 'rerun_scripts', 'post_discord'];
+        const btn = document.getElementById('runActionsBtn');
+        const countEl = document.getElementById('actionCount');
+        const note = document.getElementById('folded-note');
+        const overrideInputs = form.querySelectorAll('#override-fields input, #override-fields select');
+
+        function refresh() {
+            const retranscribe = byValue('retranscribe').checked;
+            covered.forEach(v => {
+                const c = byValue(v);
+                if (retranscribe) { c.checked = false; c.disabled = true; }
+                else { c.disabled = false; }
+            });
+            note.classList.toggle('d-none', !retranscribe);
+            // Model override applies to the recap, which re-transcribe also triggers.
+            const recapRuns = byValue('regenerate_summary').checked || retranscribe;
+            overrideInputs.forEach(el => { el.disabled = !recapRuns; });
+            const n = checks.filter(c => c.checked && !c.disabled).length;
+            countEl.textContent = n;
+            btn.disabled = n === 0;
+        }
+        checks.forEach(c => c.addEventListener('change', refresh));
+        refresh();
+
+        form.addEventListener('submit', e => {
+            const selected = checks.filter(c => c.checked && !c.disabled);
+            if (!selected.length) { e.preventDefault(); return; }
+            const lines = selected.map(c => '• ' + c.dataset.label + (c.dataset.warn ? ' (' + c.dataset.warn + ')' : ''));
+            if (!confirm('Run these actions?\n\n' + lines.join('\n'))) e.preventDefault();
+        });
+    })();
+
     // ── Live Job Polling ─────────────────────────────────────────────────────
     const SESSION_ID = {{ recording_session.id }};
     const POLL_URL   = `/api/session/${SESSION_ID}/jobs`;
@@ -568,31 +614,45 @@
         badge.className = 'badge ms-2 rounded-pill align-text-top ' + (SESSION_STATUS_CLASSES[status] || 'bg-secondary');
         badge.textContent = status;
     }
+    function jobTitle(step) {
+        return step.replace(/_/g, ' ').replace(/:/g, ': ').replace(/\b\w/g, c => c.toUpperCase());
+    }
+    function renderJobTimes(el) {
+        if (!el || !el.dataset.created) return;
+        const created = new Date(el.dataset.created);
+        const updated = el.dataset.updated ? new Date(el.dataset.updated) : null;
+        const full = { dateStyle: 'medium', timeStyle: 'medium' };
+        let text = 'Queued ' + created.toLocaleString([], full);
+        if (updated) {
+            const sameDay = created.toDateString() === updated.toDateString();
+            const when = sameDay ? updated.toLocaleTimeString([], { timeStyle: 'medium' }) : updated.toLocaleString([], full);
+            if (el.dataset.status === 'completed' || el.dataset.status === 'error') text += ' · Finished ' + when;
+            else if (el.dataset.status === 'processing') text += ' · Last update ' + when;
+        }
+        el.textContent = text;
+    }
     function upsertJobCard(job) {
         const accordion = document.getElementById('jobAccordion');
         let card = document.getElementById(`job-card-${job.id}`);
         if (!card) {
+            const open = job.status === 'processing';
             card = document.createElement('div');
             card.className = 'accordion-item';
             card.id = `job-card-${job.id}`;
             card.innerHTML = `
                 <h2 class="accordion-header">
-                    <button class="accordion-button" type="button" data-bs-toggle="collapse" data-bs-target="#collapse${job.id}">
+                    <button class="accordion-button ${open ? '' : 'collapsed'}" type="button" data-bs-toggle="collapse" data-bs-target="#collapse${job.id}">
                         <div class="d-flex w-100 justify-content-between align-items-center me-3">
-                            <span><strong>${job.step.charAt(0).toUpperCase()+job.step.slice(1)}</strong>
-                                <span id="job-status-${job.id}" class="badge ms-2 bg-secondary">${job.status}</span></span>
+                            <span><strong>${jobTitle(job.step)}</strong>
+                                <span id="job-status-${job.id}" class="badge ms-2 bg-secondary">${job.status}</span>
+                                <small id="job-times-${job.id}" class="job-times d-block text-muted"></small></span>
                             <small id="job-time-${job.id}" class="text-muted"><i class="bi bi-stopwatch"></i> ${job.duration}</small>
                         </div>
                     </button>
                 </h2>
-                <div id="collapse${job.id}" class="accordion-collapse collapse show" data-bs-parent="#jobAccordion">
+                <div id="collapse${job.id}" class="accordion-collapse collapse ${open ? 'show' : ''}" data-bs-parent="#jobAccordion">
                     <div class="accordion-body bg-dark text-light p-2">
                         <pre id="job-logs-${job.id}" style="max-height:300px;overflow-y:auto;font-size:0.8rem;margin:0;"></pre>
-                        <div id="job-retry-${job.id}" class="mt-2 pt-2 border-top border-secondary text-end d-none">
-                            <form method="POST" action="/job/${job.id}/retry" style="display:inline;">
-                                <button type="submit" class="btn btn-sm btn-danger">Retry Step</button>
-                            </form>
-                        </div>
                     </div>
                 </div>`;
             accordion.appendChild(card);
@@ -601,20 +661,27 @@
         if (statusBadge) { statusBadge.className = 'badge ms-2 ' + (STATUS_CLASSES[job.status]||'bg-secondary'); statusBadge.textContent = job.status; }
         const timeEl = document.getElementById(`job-time-${job.id}`);
         if (timeEl) timeEl.innerHTML = `<i class="bi bi-stopwatch"></i> ${job.duration}`;
+        const timesEl = document.getElementById(`job-times-${job.id}`);
+        if (timesEl) {
+            timesEl.dataset.created = job.created_at || '';
+            timesEl.dataset.updated = job.updated_at || '';
+            timesEl.dataset.status = job.status;
+            renderJobTimes(timesEl);
+        }
         const logsEl = document.getElementById(`job-logs-${job.id}`);
         if (logsEl && logsEl.textContent !== job.logs) {
             const atBottom = logsEl.scrollHeight - logsEl.scrollTop <= logsEl.clientHeight + 40;
             logsEl.textContent = job.logs;
             if (atBottom) logsEl.scrollTop = logsEl.scrollHeight;
         }
-        const retryEl = document.getElementById(`job-retry-${job.id}`);
-        if (retryEl) retryEl.classList.toggle('d-none', job.status !== 'error');
+        // Expand while a step is running, collapse when it finishes. Errored
+        // steps are never auto-expanded; click one to read its log.
         const prevStatus = jobPrevStatus[job.id];
         if (prevStatus !== job.status) {
             const collapseEl = document.getElementById(`collapse${job.id}`);
             if (collapseEl) {
                 const bsCollapse = bootstrap.Collapse.getOrCreateInstance(collapseEl, { toggle: false });
-                if (job.status === 'processing' || job.status === 'error') bsCollapse.show();
+                if (job.status === 'processing') bsCollapse.show();
                 else if (job.status === 'completed' && prevStatus === 'processing') bsCollapse.hide();
             }
             jobPrevStatus[job.id] = job.status;

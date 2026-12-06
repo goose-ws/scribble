@@ -44,6 +44,13 @@ def get_archive_path(campaign_name, session_date):
             return candidate
         counter += 1
 
+# Jobs queued from the session "Actions" checklist start their log with this
+# marker. If one of them fails, the remaining checklist jobs for the same
+# session are skipped (so e.g. a failed recap does not go on to post the old
+# recap to Discord, or delete audio you still need to retry with).
+CHECKLIST_MARKER = "Queued from action checklist"
+
+
 class JobManager(threading.Thread):
     def __init__(self, app):
         super().__init__()
@@ -72,7 +79,7 @@ class JobManager(threading.Thread):
             try:
                 with self.app.app_context():
                     # Get the oldest pending job
-                    job = Job.query.filter_by(status='pending').order_by(Job.created_at.asc()).first()
+                    job = Job.query.filter_by(status='pending').order_by(Job.created_at.asc(), Job.id.asc()).first()
                     if job:
                         # Mark as processing immediately
                         job.status = 'processing'
@@ -180,12 +187,80 @@ class JobManager(threading.Thread):
             except Exception as e:
                 job.logs += f"\n[Warning] Failed to delete {os.path.basename(f_path)}: {e}"
 
+    def settle_session_status(self, session):
+        """After a standalone step, restore a sensible session status once nothing else is queued."""
+        remaining = Job.query.filter(
+            Job.session_id == session.id,
+            Job.status.in_(['pending', 'processing']),
+            Job.id != getattr(self, '_current_job_id', None)
+        ).count()
+        if remaining == 0:
+            session.status = "Completed" if session.summary_text else "Ready"
+
+    def rebuild_master_transcript(self, job, session):
+        """Merge the per-user transcripts into the session's master transcript."""
+        from app import apply_transcript_options
+        from models import Transcript
+
+        transcripts = Transcript.query.filter_by(session_id=session.id).all()
+        if not any(t.content for t in transcripts):
+            err = Exception("No per-user transcripts found to rebuild the master transcript from.")
+            err.user_facing = True
+            raise err
+
+        all_lines = []
+        ts_pattern = re.compile(r'^\[(\d{2}:\d{2}:\d{2})\]')
+        for t in transcripts:
+            if not t.content:
+                continue
+            for line in t.content.split('\n'):
+                match = ts_pattern.match(line)
+                if match:
+                    h, m, sec = map(int, match.group(1).split(':'))
+                    all_lines.append((h * 3600 + m * 60 + sec, line))
+                else:
+                    all_lines.append((999999, line))
+
+        all_lines.sort(key=lambda x: x[0])
+        final_text = "\n".join(x[1] for x in all_lines)
+
+        # Apply username renaming so the stored master transcript uses display names
+        if session.campaign:
+            final_text = apply_transcript_options(final_text, session.campaign)
+
+        session.transcript_text = final_text
+        os.makedirs(session.directory_path, exist_ok=True)
+        with open(os.path.join(session.directory_path, "session_transcript.txt"), 'w', encoding='utf-8') as f:
+            f.write(final_text)
+
+        job.logs += f"\nMaster transcript rebuilt from {len(transcripts)} user transcript(s)."
+
+    def cleanup_session_files(self, job, session):
+        """Delete raw audio files for a session from disk (record, transcript and recap are kept)."""
+        removable = {'.flac', '.zip', '.opus', '.ogg', '.mp3', '.wav', '.m4a'}
+        removed, errors = [], []
+        if os.path.exists(session.directory_path):
+            for fname in os.listdir(session.directory_path):
+                if any(fname.lower().endswith(ext) for ext in removable):
+                    try:
+                        os.remove(os.path.join(session.directory_path, fname))
+                        removed.append(fname)
+                    except Exception as e:
+                        errors.append(f"{fname}: {e}")
+        if removed:
+            job.logs += f"\nRemoved {len(removed)} file(s): {', '.join(removed)}"
+        else:
+            job.logs += "\nNo raw audio files found to remove."
+        if errors:
+            job.logs += f"\nCould not remove: {'; '.join(errors)}"
+
     def process_job(self, job):
         """
         Executes the specific task based on job.step
         NOTE: This runs inside the 'with self.app.app_context():' block from run()
         """
         logging.info(f"Processing Job {job.id}: {job.step} for Session {job.session_id}")
+        self._current_job_id = job.id
 
         try:
             config = load_config()
@@ -279,6 +354,23 @@ class JobManager(threading.Thread):
             elif job.step == 'run_scripts':
                 self.run_campaign_scripts(job, config)
                 job.status = 'completed'
+                self.settle_session_status(session)
+                db.session.commit()
+                return
+
+            # --- 3b. MASTER TRANSCRIPT REBUILD ---
+            elif job.step == 'rebuild_transcript':
+                self.rebuild_master_transcript(job, session)
+                job.status = 'completed'
+                self.settle_session_status(session)
+                db.session.commit()
+                return
+
+            # --- 3c. RAW FILE CLEANUP ---
+            elif job.step == 'cleanup_files':
+                self.cleanup_session_files(job, session)
+                job.status = 'completed'
+                self.settle_session_status(session)
                 db.session.commit()
                 return
 
@@ -300,9 +392,9 @@ class JobManager(threading.Thread):
             job.status = 'error'
 
             from llm_engine import SummaryGenerationError
-            if isinstance(e, SummaryGenerationError):
+            if isinstance(e, SummaryGenerationError) or getattr(e, 'user_facing', False):
                 # Expected, already-diagnosed failure (e.g. provider outage
-                # after exhausting retries) — the message is written to be
+                # after exhausting retries, or no audio file transcribing) — the message is written to be
                 # read as-is, so skip the traceback noise in the job log.
                 job.logs += f"\nJob failed: {str(e)}"
             else:
@@ -310,4 +402,17 @@ class JobManager(threading.Thread):
 
             if 'session' in locals() and session:
                 session.status = "Error"
+
+            # If this job came from the action checklist, skip the rest of that
+            # checklist run for this session.
+            if CHECKLIST_MARKER in (job.logs or ''):
+                later = Job.query.filter(
+                    Job.session_id == job.session_id,
+                    Job.status == 'pending',
+                    Job.id > job.id
+                ).all()
+                for j in later:
+                    if CHECKLIST_MARKER in (j.logs or ''):
+                        j.status = 'error'
+                        j.logs += "\nSkipped: an earlier selected step failed."
             db.session.commit()

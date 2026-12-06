@@ -177,6 +177,222 @@ def build_recap_context_file(session, config):
     return tmp.name
 
 
+# --- AUTO MODEL SELECTION ---
+#
+# When "Auto determine latest model" is on, the model name is looked up from
+# the provider's own model list instead of using the typed-in value. Results
+# are cached for a few hours so we are not listing models on every summary.
+# If a lookup fails, the last good result is used, and failing that, a
+# fallback (see each function).
+#
+# "Latest" depends on the provider, because newest is not always what you want
+# (a newer, bigger tier can cost much more). Change these constants to
+# follow a different tier:
+#   Google    - Gemini elemental names (gemini-4-hydrogen, ...): the element is
+#               a tier, not a version. Hydrogen is the fast, free-tier model.
+#   OpenAI    - the newest plain flagship "gpt-N" / "gpt-N.M" model (variants
+#               such as -mini, -nano, -pro and dated snapshots are skipped).
+#   Anthropic - the most recently released model of AUTO_ANTHROPIC_TIER.
+# Ollama is not supported: it only lists whatever is installed locally.
+AUTO_CACHE_SECONDS = 6 * 60 * 60
+
+AUTO_GEMINI_TIER = "hydrogen"
+AUTO_GEMINI_FALLBACK = "gemini-4-hydrogen"
+
+AUTO_OPENAI_PATTERN = re.compile(r'^gpt-(\d+(?:\.\d+)?)$')
+
+AUTO_ANTHROPIC_TIER = "sonnet"
+
+AUTO_MODEL_PROVIDERS = ('Google', 'OpenAI', 'Anthropic')
+
+_auto_model_cache = {}  # provider -> {'model': str, 'fetched_at': float}
+
+
+def _auto_cache_get(provider):
+    """Returns (cached_model_or_None, is_fresh)."""
+    entry = _auto_model_cache.get(provider)
+    if not entry:
+        return None, False
+    return entry['model'], (time.time() - entry['fetched_at']) < AUTO_CACHE_SECONDS
+
+
+def _auto_cache_set(provider, model):
+    _auto_model_cache[provider] = {'model': model, 'fetched_at': time.time()}
+
+
+def resolve_latest_gemini_model(config, fallback_model=None):
+    """
+    Newest generateContent-capable Gemini model in AUTO_GEMINI_TIER.
+
+    On failure falls back to the last good result, then the typed model (only
+    if it looks like a Gemini model, since the typed model may belong to a
+    different provider), then AUTO_GEMINI_FALLBACK.
+    """
+    cached, fresh = _auto_cache_get('Google')
+    if cached and fresh:
+        return cached
+    typed_ok = fallback_model if (fallback_model or '').startswith('gemini') else None
+    fallback = cached or typed_ok or AUTO_GEMINI_FALLBACK
+
+    api_key = config.get('google_api_key')
+    if not api_key:
+        return fallback
+
+    pattern = re.compile(r'^models/gemini-(\d+(?:\.\d+)?)-' + re.escape(AUTO_GEMINI_TIER) + r'$')
+    best_version = None
+    best_name = None
+
+    try:
+        page_token = None
+        while True:
+            params = {'key': api_key, 'pageSize': 1000}
+            if page_token:
+                params['pageToken'] = page_token
+            resp = requests.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params=params, timeout=15
+            )
+            if resp.status_code != 200:
+                raise Exception(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            data = resp.json()
+
+            for m in data.get('models', []):
+                if 'generateContent' not in m.get('supportedGenerationMethods', []):
+                    continue
+                match = pattern.match(m.get('name', ''))
+                if not match:
+                    continue
+                version = float(match.group(1))
+                if best_version is None or version > best_version:
+                    best_version = version
+                    best_name = m['name'].split('/', 1)[1]
+
+            page_token = data.get('nextPageToken')
+            if not page_token:
+                break
+    except Exception as e:
+        logging.warning(f"Auto model lookup (Google) failed ({e}); using {fallback}")
+        return fallback
+
+    if not best_name:
+        logging.warning(f"Auto model lookup (Google) found no '{AUTO_GEMINI_TIER}' model; using {fallback}")
+        return fallback
+
+    _auto_cache_set('Google', best_name)
+    logging.info(f"Auto model selection (Google) resolved to {best_name}")
+    return best_name
+
+
+def resolve_latest_openai_model(config, fallback_model):
+    """Newest plain flagship gpt-N model. Falls back to the typed model."""
+    cached, fresh = _auto_cache_get('OpenAI')
+    if cached and fresh:
+        return cached
+    fallback = cached or fallback_model
+
+    api_key = config.get('openai_api_key')
+    if not api_key:
+        return fallback
+
+    try:
+        resp = requests.get(
+            "https://api.openai.com/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15
+        )
+        if resp.status_code != 200:
+            raise Exception(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        ids = [m.get('id', '') for m in resp.json().get('data', [])]
+    except Exception as e:
+        logging.warning(f"Auto model lookup (OpenAI) failed ({e}); using {fallback}")
+        return fallback
+
+    best_version = None
+    best_name = None
+    for model_id in ids:
+        match = AUTO_OPENAI_PATTERN.match(model_id)
+        if not match:
+            continue
+        version = float(match.group(1))
+        if best_version is None or version > best_version:
+            best_version = version
+            best_name = model_id
+
+    if not best_name:
+        logging.warning(f"Auto model lookup (OpenAI) found no plain 'gpt-N' model; using {fallback}")
+        return fallback
+
+    _auto_cache_set('OpenAI', best_name)
+    logging.info(f"Auto model selection (OpenAI) resolved to {best_name}")
+    return best_name
+
+
+def resolve_latest_anthropic_model(config, fallback_model):
+    """Most recently released model whose ID contains AUTO_ANTHROPIC_TIER."""
+    cached, fresh = _auto_cache_get('Anthropic')
+    if cached and fresh:
+        return cached
+    fallback = cached or fallback_model
+
+    api_key = config.get('anthropic_api_key')
+    if not api_key:
+        return fallback
+
+    headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    best_created = None
+    best_name = None
+
+    try:
+        after_id = None
+        while True:
+            params = {'limit': 1000}
+            if after_id:
+                params['after_id'] = after_id
+            resp = requests.get(
+                "https://api.anthropic.com/v1/models",
+                headers=headers, params=params, timeout=15
+            )
+            if resp.status_code != 200:
+                raise Exception(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            data = resp.json()
+
+            for m in data.get('data', []):
+                model_id = m.get('id', '')
+                if AUTO_ANTHROPIC_TIER not in model_id:
+                    continue
+                created = m.get('created_at', '')  # ISO timestamps sort correctly as text
+                if best_created is None or created > best_created:
+                    best_created = created
+                    best_name = model_id
+
+            if data.get('has_more') and data.get('last_id'):
+                after_id = data['last_id']
+            else:
+                break
+    except Exception as e:
+        logging.warning(f"Auto model lookup (Anthropic) failed ({e}); using {fallback}")
+        return fallback
+
+    if not best_name:
+        logging.warning(f"Auto model lookup (Anthropic) found no '{AUTO_ANTHROPIC_TIER}' model; using {fallback}")
+        return fallback
+
+    _auto_cache_set('Anthropic', best_name)
+    logging.info(f"Auto model selection (Anthropic) resolved to {best_name}")
+    return best_name
+
+
+def resolve_auto_model(provider, config, typed_model):
+    """Pick the model for `provider` in auto mode. typed_model is the fallback."""
+    if provider == 'Google':
+        return resolve_latest_gemini_model(config, typed_model)
+    if provider == 'OpenAI':
+        return resolve_latest_openai_model(config, typed_model)
+    if provider == 'Anthropic':
+        return resolve_latest_anthropic_model(config, typed_model)
+    return typed_model
+
+
 # --- PROVIDER FUNCTIONS ---
 
 def send_google(prompt, transcript_path, config, recap_context_path=None):
@@ -674,6 +890,23 @@ def run_summary(job, config, post_to_discord_enabled=True):
         # Precedence: session override > campaign override > global config default.
         effective_provider = session.effective_llm_provider(config)
         effective_model = session.effective_llm_model(config)
+
+        # Auto mode only replaces the *global default* model. A campaign or
+        # session that sets its own model still wins. Ollama is not supported.
+        has_model_override = bool(
+            session.session_llm_model or (session.campaign and session.campaign.llm_model)
+        )
+        if (effective_provider in AUTO_MODEL_PROVIDERS
+                and config.get('llm_model_auto')
+                and not has_model_override):
+            typed_model = effective_model
+            effective_model = resolve_auto_model(effective_provider, config, typed_model)
+            looked_up, _ = _auto_cache_get(effective_provider)
+            if looked_up == effective_model:
+                job.logs += f"\nAuto-selected {effective_provider} model: {effective_model}"
+            else:
+                job.logs += (f"\nCould not determine the latest {effective_provider} model; "
+                             f"using fallback model: {effective_model}")
 
         config['active_llm_provider'] = effective_provider
         config['active_llm_model'] = effective_model
