@@ -31,7 +31,7 @@ app = Flask(__name__)
 app_config = load_config()
 app.secret_key = app_config.get('flask_secret_key', 'fallback_dev_key_if_config_fails')
 
-APP_VERSION = '4.3.16'
+APP_VERSION = '4.3.17'
 
 def apply_transcript_options(text, campaign, session=None):
     """
@@ -894,6 +894,8 @@ def upload():
         return jsonify({'error': 'No campaign selected'}), 400
 
     if file:
+        # Checkbox on the upload form. A missing field (older clients) means "start".
+        start_processing = request.form.get('start_processing', 'on') == 'on'
         filename = secure_filename(file.filename)
         upload_id = datetime.now().strftime('%Y%m%d_%H%M%S')
         upload_dir = os.path.join('/data/input', upload_id)
@@ -940,7 +942,7 @@ def upload():
                 local_time_str=local_time_str,
                 original_filename=filename,
                 directory_path=upload_dir,
-                status="Processing"
+                status="Processing" if start_processing else "Uploaded"
             )
 
             db.session.add(new_session)
@@ -948,11 +950,15 @@ def upload():
 
             renumber_campaign_sessions(campaign_id)
 
-            initial_job = Job(session_id=new_session.id, step="transcribe", status="pending", logs="Job queued.")
-            db.session.add(initial_job)
-            db.session.commit()
+            if start_processing:
+                initial_job = Job(session_id=new_session.id, step="transcribe", status="pending", logs="Job queued.")
+                db.session.add(initial_job)
+                db.session.commit()
+                return jsonify({'success': True, 'redirect': url_for('dashboard')})
 
-            return jsonify({'success': True, 'redirect': url_for('dashboard')})
+            # Not started: land on the session page so settings (e.g. the Whisper
+            # model) can be adjusted, then start from Session Actions.
+            return jsonify({'success': True, 'redirect': url_for('session_detail', session_id=new_session.id)})
 
         except Exception as e:
             logging.error(f"Upload failed: {e}")
@@ -998,6 +1004,20 @@ def save_session_settings(session_id):
             setattr(session_obj, field, False)
         else:
             setattr(session_obj, field, None)
+
+    # --- Whisper model override (blank = inherit campaign/global) ---
+    submitted_whisper = (request.form.get('session_whisper_model') or '').strip()
+    if not submitted_whisper:
+        session_obj.session_whisper_model = None
+    elif submitted_whisper != (session_obj.session_whisper_model or ''):
+        status, msg = validate_whisper_model(submitted_whisper, load_config().get('hf_token'))
+        if status == 'invalid':
+            flash(f"Whisper model '{submitted_whisper}' was not saved: {msg} "
+                  f"Other session settings were saved.", 'error')
+        else:
+            session_obj.session_whisper_model = submitted_whisper
+            if status == 'unverified':
+                flash(f"Whisper model saved, but could not be verified: {msg}", 'warning')
 
     db.session.commit()
     flash('Session settings saved.', 'success')

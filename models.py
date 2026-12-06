@@ -67,6 +67,12 @@ class Session(db.Model):
     session_consolidate_lines = db.Column(db.Boolean, nullable=True)
     session_llm_provider = db.Column(db.String(50), nullable=True)
     session_llm_model = db.Column(db.String(100), nullable=True)
+    session_whisper_model = db.Column(db.String(100), nullable=True)
+
+    # Recorded by the transcription step (full runs only) for the Discord recap
+    whisper_model_used = db.Column(db.String(100), nullable=True)
+    audio_duration_seconds = db.Column(db.Float, nullable=True)
+    transcription_seconds = db.Column(db.Float, nullable=True)
 
     jobs = db.relationship('Job', backref='session', lazy=True, cascade="all, delete-orphan")
     transcripts = db.relationship('Transcript', backref='session', lazy=True, cascade="all, delete-orphan")

@@ -40,6 +40,17 @@
                             <div class="form-text">Leave blank to auto-detect from the zip's <code>info.txt</code>. Set this for uploads without one, or to correct the date.</div>
                         </div>
 
+                        <div class="mb-4">
+                            {# Checkbox first, hidden "off" second: an unchecked box sends nothing, so the hidden
+                               value is what gets read. When checked, "on" arrives first and wins. #}
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" name="start_processing" id="startProcessing" value="on" checked>
+                                <input type="hidden" name="start_processing" value="off">
+                                <label class="form-check-label fw-bold" for="startProcessing">Begin session processing after upload</label>
+                            </div>
+                            <div class="form-text">Uncheck to upload only. You'll land on the session page, where you can adjust settings (such as the Whisper model) and start transcription from Session Actions.</div>
+                        </div>
+
                         <div class="d-none mb-3" id="progressWrapper">
                             <div class="progress" style="height: 25px;">
                                 <div class="progress-bar progress-bar-striped progress-bar-animated" role="progressbar" style="width: 0%" id="progressBar">0%</div>
@@ -49,7 +60,7 @@
 
                         <div class="d-grid">
                             <button type="submit" class="btn btn-primary btn-lg py-3" id="uploadBtn">
-                                <span id="btnText">Upload & Process</span>
+                                <span id="btnText">Upload &amp; Process</span>
                                 <span id="btnSpinner" class="spinner-border spinner-border-sm d-none" role="status" aria-hidden="true"></span>
                             </button>
                         </div>
@@ -141,6 +152,10 @@
         // Send
         xhr.open('POST', '/upload', true);
         xhr.send(formData);
+    });
+
+    document.getElementById('startProcessing').addEventListener('change', function () {
+        document.getElementById('btnText').textContent = this.checked ? 'Upload & Process' : 'Upload';
     });
 </script>
 {% endblock %}

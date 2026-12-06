@@ -315,6 +315,21 @@ def run_migration():
                     conn.execute(text("ALTER TABLE session ADD COLUMN session_llm_model VARCHAR(100) NULL"))
                     conn.commit()
 
+                # --- Session: per-session Whisper model + transcription stats ---
+                for col_name, col_type in (
+                    ("session_whisper_model", "VARCHAR(100) NULL"),
+                    ("whisper_model_used", "VARCHAR(100) NULL"),
+                    ("audio_duration_seconds", "FLOAT NULL"),
+                    ("transcription_seconds", "FLOAT NULL"),
+                ):
+                    try:
+                        conn.execute(text(f"SELECT {col_name} FROM session LIMIT 1"))
+                        logger.info(f"Column '{col_name}' already exists in Session.")
+                    except Exception:
+                        logger.info(f"Adding '{col_name}' column to Session...")
+                        conn.execute(text(f"ALTER TABLE session ADD COLUMN {col_name} {col_type}"))
+                        conn.commit()
+
                 # --- Campaign: New VAD Settings ---
                 try:
                     conn.execute(text("SELECT vad_min_silence_ms FROM campaign LIMIT 1"))

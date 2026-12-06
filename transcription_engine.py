@@ -2,6 +2,7 @@ import os
 import glob
 import logging
 import threading
+import time
 from datetime import datetime
 from faster_whisper import WhisperModel
 from database import db
@@ -56,12 +57,18 @@ def format_timestamp(seconds):
     return "{:02d}:{:02d}:{:02d}".format(int(h), int(m), int(s))
 
 def run_transcription(job, config, app):
+    t_start = time.monotonic()   # total transcription time includes model load
     session = Session.query.get(job.session_id)
     if not session:
         raise Exception("Session not found")
 
     # Resolve effective config: campaign overrides take precedence over globals
     effective = get_effective_config(config, session.campaign)
+
+    # A per-session Whisper model beats the campaign and global settings
+    if session.session_whisper_model:
+        effective['whisper_model'] = session.session_whisper_model
+        job.logs += f"\n[Config] Using session-level Whisper model: {session.session_whisper_model}"
 
     # 1. Setup Logging
     db_handler = DBLogHandler(job.id, app)
@@ -115,6 +122,7 @@ def run_transcription(job, config, app):
     db.session.commit()
 
     master_transcript = []
+    max_audio_seconds = 0.0   # each file is one speaker's full-length track, so session length = longest file
     attempted = 0
     failures = []   # (filename, error message) for files that raised
 
@@ -149,6 +157,8 @@ def run_transcription(job, config, app):
                     min_speech_duration_ms=effective.get('vad_offset', 0.363)
                 )
             )
+
+            max_audio_seconds = max(max_audio_seconds, getattr(info, 'duration', 0) or 0)
 
             for segment in segments:
                 start_fmt = format_timestamp(segment.start)
@@ -221,6 +231,12 @@ def run_transcription(job, config, app):
 
     job.logs += f"\nMaster transcript saved to: {transcript_path}"
     session.transcript_text = final_text
+
+    # Record what was used for the Discord recap (full runs only)
+    if not target_user:
+        session.whisper_model_used = model_size
+        session.audio_duration_seconds = max_audio_seconds or None
+        session.transcription_seconds = time.monotonic() - t_start
     db.session.commit()
 
     return True

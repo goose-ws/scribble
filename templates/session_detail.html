@@ -275,6 +275,31 @@
                     <div class="form-text">Changes take effect on the next "Re-Generate Master Transcript" or "Re-Request Recap".</div>
                 </div>
 
+                <!-- Whisper Model -->
+                <div class="mb-3">
+                    <label class="form-label fw-bold">
+                        Whisper Model
+                        <a href="https://huggingface.co/models?sort=likes&search=whisper" target="_blank" rel="noopener"
+                           class="ms-1 text-decoration-none fw-normal" title="Browse Whisper models on Hugging Face (look for faster-whisper / ct2 models)">
+                            <i class="bi bi-box-arrow-up-right"></i>
+                        </a>
+                        {% if not recording_session.session_whisper_model %}
+                            <span class="badge bg-secondary inherit-badge">Inheriting</span>
+                        {% else %}
+                            <span class="badge bg-primary inherit-badge">Session override active</span>
+                        {% endif %}
+                    </label>
+                    <input type="text" name="session_whisper_model" class="form-control form-control-sm"
+                           value="{{ recording_session.session_whisper_model or '' }}"
+                           placeholder="Inherit ({{ recording_session.campaign.whisper_model or config.whisper_model }})">
+                    <div class="form-text">
+                        Leave blank to inherit. Used the next time this session is transcribed. Changes are checked on save.
+                        {% if recording_session.whisper_model_used %}
+                            Last transcribed with <code>{{ recording_session.whisper_model_used }}</code>.
+                        {% endif %}
+                    </div>
+                </div>
+
                 <button type="submit" class="btn btn-success btn-sm">
                     <i class="bi bi-check-lg"></i> Save Session Settings
                 </button>
@@ -414,9 +439,9 @@
 
                     <div class="form-check mb-3">
                         <input class="form-check-input action-check" type="checkbox" name="actions" value="retranscribe" id="act-retranscribe"
-                               data-label="Re-transcribe session (full)" data-warn="overwrites ALL transcripts"
+                               data-label="{% if recording_session.transcript_text %}Re-transcribe{% else %}Transcribe{% endif %} session (full)" {% if recording_session.transcript_text %}data-warn="overwrites ALL transcripts"{% endif %}
                                {% if not folder_exists %}disabled{% endif %}>
-                        <label class="form-check-label" for="act-retranscribe"><i class="bi bi-mic-fill"></i> Re-transcribe session (full)</label>
+                        <label class="form-check-label" for="act-retranscribe"><i class="bi bi-mic-fill"></i> {% if recording_session.transcript_text %}Re-transcribe{% else %}Transcribe{% endif %} session (full)</label>
                         <small class="d-block text-muted">Also rebuilds the master transcript, then re-runs the recap, scripts and Discord post.</small>
                         {% if not folder_exists %}<small class="d-block text-danger">Zip file not in archive</small>{% endif %}
                     </div>

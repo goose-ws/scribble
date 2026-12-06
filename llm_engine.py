@@ -56,6 +56,47 @@ def clean_markdown(text):
 def format_duration(seconds):
     return f"{seconds:.3f}s"
 
+def format_hms(seconds):
+    """Compact duration for recaps, e.g. 40m 54s or 3h 12m 05s."""
+    seconds = int(round(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def build_transcription_line(session, transcript_path=None):
+    """
+    One recap line describing the transcription: Whisper model, audio length,
+    word count and transcription time. Parts that were never recorded (e.g.
+    sessions transcribed before this was tracked) are simply left out.
+    """
+    parts = []
+    if session.whisper_model_used:
+        parts.append(f"Whisper: `{session.whisper_model_used}`")
+    if session.audio_duration_seconds:
+        parts.append(f"Audio: `{format_hms(session.audio_duration_seconds)}`")
+
+    text = session.transcript_text or ''
+    if not text and transcript_path and os.path.exists(transcript_path):
+        try:
+            with open(transcript_path, 'r', encoding='utf-8') as f:
+                text = f.read()
+        except Exception:
+            text = ''
+    words = len(text.split())
+    if words:
+        parts.append(f"Words: `{words:,}`")
+
+    if session.transcription_seconds:
+        parts.append(f"Transcribed in: `{format_hms(session.transcription_seconds)}`")
+
+    return ("🎙️ " + " | ".join(parts) + "\n") if parts else ""
+
+
 def format_wait(seconds):
     """Human-readable form of a retry delay, e.g. 45 -> '45s', 300 -> '5m', 3600 -> '1h'."""
     seconds = int(seconds)
@@ -982,10 +1023,12 @@ def run_summary(job, config, post_to_discord_enabled=True):
             formatted_date = session.session_date.strftime("%B %d, %Y")
 
         tokens = stats['tokens']
+        transcription_line = build_transcription_line(session, transcript_path)
         header = (
             f"## {formatted_date} Session Recap\n\n"
             f"🤖 LLM Provider: `{stats['provider']}`\n"
             f"📋 Model: `{stats['model']}`\n"
+            f"{transcription_line}"
             f"⌚ API time: `{format_duration(stats['duration'])}`\n"
             f"🧾 Tokens: `{tokens['prompt']} in | {tokens['completion']} out | {tokens['total']} total`\n\n"
         )
