@@ -31,3 +31,7 @@ updates:
       # still needs. Stay on CUDA 12.x until upstream supports CUDA 13.
       - dependency-name: "nvidia/cuda"
         update-types: ["version-update:semver-major"]
+      # Python 3.15: onnxruntime (needed by faster-whisper) has no wheels yet.
+      # Revisit when onnxruntime publishes cp315 wheels.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major"]
