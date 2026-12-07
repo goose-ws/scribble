@@ -1,6 +1,6 @@
 Flask==3.1.3
 gunicorn==27.0.1
-SQLAlchemy==2.0.51
+SQLAlchemy==2.0.58
 faster-whisper==1.2.1
 # PyAV 19 removed the `metadata_errors` argument that faster-whisper 1.2.1 passes to av.open().
 # Keep at 17.x (newest with Python 3.10 wheels, which the CUDA image needs) until faster-whisper releases a fix, or every audio file fails to decode.
