@@ -11,7 +11,7 @@ requests==2.34.2
 Flask-SQLAlchemy==3.1.1
 pytz==2026.6
 psycopg2-binary==2.9.13
-PyMySQL==1.2.0
+PyMySQL==1.2.4
 markdown==3.10.2
 xhtml2pdf==0.2.29
 pypdf==7.2.0
