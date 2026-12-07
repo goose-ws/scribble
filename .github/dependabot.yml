@@ -12,14 +12,22 @@ updates:
     schedule:
       interval: "weekly"
     ignore:
-      # SQLAlchemy 2.1 requires Python 3.11+, but the CUDA image runs Python 3.10.
-      # Stay on 2.0.x (patch releases still come through) until the CUDA image moves.
+      # The rules below (sqlalchemy, av, markdown) all exist because the CUDA image
+      # (Ubuntu 22.04) runs Python 3.10. Once Dockerfile.cuda moves to a base with
+      # Python 3.11+ (e.g. Ubuntu 24.04), review and remove them.
+
+      # SQLAlchemy 2.1 requires Python 3.11+.
+      # Stay on 2.0.x (patch releases still come through).
       - dependency-name: "sqlalchemy"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      # PyAV 19 removed the metadata_errors argument faster-whisper passes to av.open(),
-      # and newer majors may drop the Python 3.10 wheels the CUDA image needs.
+      # PyAV 18+ no longer has Python 3.10 wheels, and 19 removed the metadata_errors
+      # argument that faster-whisper passes to av.open(). Stay on 17.x.
       - dependency-name: "av"
         update-types: ["version-update:semver-major"]
+      # markdown 3.11+ requires Python 3.11+.
+      # Stay on 3.10.x (patch releases still come through).
+      - dependency-name: "markdown"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   # Maintain dependencies for Docker
   - package-ecosystem: "docker"
@@ -32,6 +40,7 @@ updates:
       - dependency-name: "nvidia/cuda"
         update-types: ["version-update:semver-major"]
       # Python 3.15: onnxruntime (needed by faster-whisper) has no wheels yet.
-      # Revisit when onnxruntime publishes cp315 wheels.
+      # A bump from 3.14-slim to 3.15-slim is a *minor* version change, so both minor
+      # and major are ignored. Revisit when onnxruntime publishes cp315 wheels.
       - dependency-name: "python"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
