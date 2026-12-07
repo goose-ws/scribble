@@ -6,7 +6,7 @@ faster-whisper==1.2.1
 # Keep at 17.x (newest with Python 3.10 wheels, which the CUDA image needs) until faster-whisper releases a fix, or every audio file fails to decode.
 av==17.1.0
 Werkzeug==3.1.8
-bcrypt==5.0.0
+bcrypt==5.1.0
 requests==2.34.2
 Flask-SQLAlchemy==3.1.1
 pytz==2026.6
